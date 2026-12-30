@@ -19,6 +19,9 @@ func GalaxySync(kwargs *types.CmdKwargs) error {
 	server := kwargs.Server
 	dest := kwargs.DestDir
 	download_concurrency := kwargs.DownloadConcurrency
+	if download_concurrency < 1 {
+		return fmt.Errorf("concurrency must be positive")
+	}
 	collections_only := kwargs.CollectionsOnly
 	roles_only := kwargs.RolesOnly
 	latest_only := kwargs.LatestOnly
@@ -27,7 +30,7 @@ func GalaxySync(kwargs *types.CmdKwargs) error {
 	version := kwargs.Version
 	requirements_file := kwargs.RequirementsFile
 
-	logrus.Infof("syncing %s to %s collections:%t roles:%t latest:%t\n", server, dest, collections_only, roles_only, latest_only)
+	logrus.Infof("syncing to %s collections:%t roles:%t latest:%t\n", dest, collections_only, roles_only, latest_only)
 
 	// need to make sure the dest exists
 	dest = utils.ExpandUser(dest)
@@ -48,17 +51,7 @@ func GalaxySync(kwargs *types.CmdKwargs) error {
 	rolesDir := path.Join(dest, "roles")
 	utils.MakeDirs(rolesDir)
 
-	// make the api client
-	/*
-		apiClient := CachedGalaxyClient{
-			baseUrl:   server,
-	        authUrl:   kwargs.AuthUrl,
-	        apiPrefix: kwargs.ApiPrefix,
-	        token:     kwargs.Token,
-			cachePath: cacheDir,
-		}
-	*/
-	apiClient := NewCachedGalaxyClient(
+	apiClient, err := NewCachedGalaxyClient(
 		server,
 		kwargs.AuthUrl,
 		kwargs.Token,
@@ -66,17 +59,19 @@ func GalaxySync(kwargs *types.CmdKwargs) error {
 		cacheDir,
 	)
 
+	if err != nil {
+		return err
+	}
 	var requirements *Requirements
 
 	if requirements_file != "" {
 		if !utils.IsFile(requirements_file) {
 			return fmt.Errorf("ERROR: %s does not exist", requirements_file)
 		}
-		requirements_, _ := parseRequirements(requirements_file)
-		pretty, _ := utils.PrettyPrint(requirements_)
-		fmt.Println(pretty)
-		//return nil
-		requirements = requirements_
+		requirements, err = parseRequirements(requirements_file)
+		if err != nil {
+			return err
+		}
 	}
 
 	if roles_only || !collections_only {
@@ -162,28 +157,24 @@ func GalaxySync(kwargs *types.CmdKwargs) error {
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, maxConcurrent) // semaphore to limit concurrency
 
-		for ix, cv := range collections {
-			sem <- struct{}{} // acquire a slot
+		var firstErr error
+		var once sync.Once
+		for _, col := range collections {
+			sem <- struct{}{}
 			wg.Add(1)
-			go func(ix int, col CollectionVersionDetail) {
+			go func() {
 				defer wg.Done()
-				defer func() { <-sem }() // release the slot
-
-				fn := path.Base(col.Artifact.FileName)
-				fp := path.Join(collectionsDir, fn)
-				if !utils.IsFile(fp) {
-					logrus.Infof("call download of %s to %s", col.DownloadUrl, fp)
-					if apiClient.accessToken != "" {
-						utils.DownloadBinaryFileToPathWithBearerToken(col.DownloadUrl, apiClient.accessToken, fp)
-					} else {
-						utils.DownloadBinaryFileToPath(col.DownloadUrl, fp)
-					}
+				defer func() { <-sem }()
+				fp := path.Join(collectionsDir, path.Base(col.Artifact.FileName))
+				if err := apiClient.download(col.DownloadUrl, fp, col.Artifact.Sha256); err != nil {
+					once.Do(func() { firstErr = err })
 				}
-
-			}(ix, cv)
+			}()
 		}
-
 		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
 
 	}
 

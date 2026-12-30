@@ -408,16 +408,10 @@ func GetRoleMetaFromTarball(f string) (types.RoleMeta, error) {
 
 	var meta types.RoleMeta
 
-	tarFileNames, _ := utils.ListFilenamesInTarGz(f)
-
-	metaFile := ""
-	for _, tfn := range tarFileNames {
-		if utils.EndsWithMetaMainYAML(tfn) {
-			metaFile = tfn
-			break
-		}
+	metaFile, err := utils.RoleMetadataPath(f)
+	if err != nil {
+		return meta, err
 	}
-
 	fmap, err := utils.ExtractFilesFromTarGz(f, []string{metaFile})
 	if err != nil {
 		fmt.Printf("ERROR extracting %s\n", err)
@@ -459,54 +453,4 @@ func GetRoleMetaFromTarball(f string) (types.RoleMeta, error) {
 	}
 
 	return meta, nil
-}
-
-/*
-func extractRoleVersionFromTarName(path string) string {
-	// Split the path into components
-	components := strings.Split(path, "/")
-	// Get the last component (filename)
-	filename := components[len(components)-1]
-	// Split the filename by hyphens
-	parts := strings.Split(filename, "-")
-	// Get the part before the last part and the extension
-	versionWithExt := parts[len(parts)-1]
-	// Remove the extension from the version
-	version := strings.TrimSuffix(versionWithExt, filepath.Ext(versionWithExt))
-	return version
-}
-*/
-
-func extractRoleVersionFromTarName(path string) string {
-	// Split the path into components
-	components := strings.Split(path, "/")
-	// Get the last component (filename)
-	filename := components[len(components)-1]
-	// Remove the ".tar.gz" extension
-	filenameWithoutExt := strings.TrimSuffix(filename, ".tar.gz")
-	// Split the filename by hyphens
-	parts := strings.Split(filenameWithoutExt, "-")
-	// Get the last part which should be the version
-	version := parts[len(parts)-1]
-	return version
-}
-
-func extractRoleNamespaceFromTarName(path string) string {
-	// Split the path into components
-	components := strings.Split(path, "/")
-	// Get the last component (filename)
-	filename := components[len(components)-1]
-	// Split the filename by hyphens
-	parts := strings.Split(filename, "-")
-	return parts[0]
-}
-
-func extractRoleNameFromTarName(path string) string {
-	// Split the path into components
-	components := strings.Split(path, "/")
-	// Get the last component (filename)
-	filename := components[len(components)-1]
-	// Split the filename by hyphens
-	parts := strings.Split(filename, "-")
-	return parts[1]
 }

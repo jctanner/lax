@@ -11,7 +11,8 @@ type rawYAML struct {
 }
 
 type RoleMeta struct {
-	GalaxyInfo GalaxyInfo `yaml:"galaxy_info"`
+	Dependencies []RoleDependency `yaml:"dependencies"`
+	GalaxyInfo   GalaxyInfo       `yaml:"galaxy_info"`
 }
 
 type GalaxyInfo struct {
@@ -144,6 +145,9 @@ func (d *RoleDependency) UnmarshalYAML(unmarshal func(interface{}) error) error 
 	case map[interface{}]interface{}:
 		if src, ok := data["src"].(string); ok {
 			d.Src = src
+		}
+		if role, ok := data["role"].(string); ok {
+			d.Name = role
 		}
 		if name, ok := data["name"].(string); ok {
 			d.Name = name

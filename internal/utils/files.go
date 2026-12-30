@@ -12,7 +12,7 @@ import (
 	"compress/gzip"
 	"io"
 
-	"github.com/sirupsen/logrus"
+	"path"
 	//"encoding/json"
 )
 
@@ -353,6 +353,10 @@ func CopyFile(src string, dst string) error {
 }
 
 func ExtractTarGz(tarGzPath, dest string) error {
+	return extractArchive(tarGzPath, dest, "")
+}
+
+func extractArchive(tarGzPath, dest, prefix string) error {
 	// Open the tar.gz file
 	file, err := os.Open(tarGzPath)
 	if err != nil {
@@ -381,7 +385,14 @@ func ExtractTarGz(tarGzPath, dest string) error {
 		}
 
 		// Determine the target file path
-		target := filepath.Join(dest, header.Name)
+		name := path.Clean(header.Name)
+		if !filepath.IsLocal(name) {
+			return fmt.Errorf("invalid archive path %q", header.Name)
+		}
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		target := filepath.Join(dest, strings.TrimPrefix(name, prefix))
 
 		// Ensure the parent directory exists
 		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
@@ -406,7 +417,9 @@ func ExtractTarGz(tarGzPath, dest string) error {
 				outFile.Close()
 				return fmt.Errorf("write file: %v", err)
 			}
-			outFile.Close()
+			if err := outFile.Close(); err != nil {
+				return err
+			}
 
 			// Set file permissions
 			if err := os.Chmod(target, os.FileMode(header.Mode)); err != nil {
@@ -419,76 +432,38 @@ func ExtractTarGz(tarGzPath, dest string) error {
 	return nil
 }
 
-// ExtractTarGz extracts a tar.gz file to the specified destination
-func ExtractRoleTarGz(tarGzPath, dest string) error {
-	// Create a temporary directory
-	tempDir, err := CreateTempDirectory()
+// RoleMetadataPath finds the outermost role in a bare or wrapped role archive.
+func RoleMetadataPath(archive string) (string, error) {
+	files, err := ListFilenamesInTarGz(archive)
+	if err != nil {
+		return "", err
+	}
+	best := ""
+	for _, f := range files {
+		clean := path.Clean(f)
+		if !EndsWithMetaMainYAML(clean) || path.Base(path.Dir(clean)) != "meta" {
+			continue
+		}
+		if best == "" || strings.Count(clean, "/") < strings.Count(path.Clean(best), "/") {
+			best = f
+		}
+	}
+	if best == "" {
+		return "", fmt.Errorf("missing role meta/main.yml in %s", archive)
+	}
+	return best, nil
+}
+
+func ExtractRoleTarGz(archive, dest string) error {
+	meta, err := RoleMetadataPath(archive)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tempDir) // Clean up the temporary directory
-
-	// Execute the tar xzvf command to extract files to the temporary directory
-	var stdout bytes.Buffer
-	cmd := exec.Command("tar", "xzvf", tarGzPath, "-C", tempDir)
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stdout
-
-	if err := cmd.Run(); err != nil {
-		stdoutLines := strings.Split(stdout.String(), "\n")
-		for _, line := range stdoutLines {
-			logrus.Errorf(line)
-		}
-		return fmt.Errorf("failed to execute tar command: %v", err)
+	root := path.Dir(path.Dir(meta))
+	if root == "." {
+		return ExtractTarGz(archive, dest)
 	}
-
-	stdoutLines := strings.Split(stdout.String(), "\n")
-	for _, line := range stdoutLines {
-		logrus.Debugf(line)
-	}
-
-	/*
-		// Copy all files from the temporary directory to the destination directory
-		if err := CopyDir(tempDir, dest); err != nil {
-			return fmt.Errorf("copy files to destination: %v", err)
-		}
-	*/
-
-	logrus.Debugf("finding 'meta' dir in tmpdir:%s", tempDir)
-
-	// find the meta dir ...
-	metaDir := ""
-	_ = filepath.Walk(tempDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		// Check if the current path is a directory
-		if info.IsDir() && info.Name() == "meta" {
-			//directories = append(directories, path)
-			metaDir = path
-			return nil
-		}
-		return nil
-	})
-	logrus.Debugf("found meta dir at %s", metaDir)
-	srcDir := filepath.Dir(metaDir)
-	logrus.Debugf("setting source dir as %s", srcDir)
-
-	// copy the src to the dst ...
-	logrus.Debugf("cp -Ra %s/. %s", srcDir, dest)
-	cmd = exec.Command("cp", "-Ra", srcDir+"/.", dest)
-
-	// Set the command's output to the standard output and error to the standard error
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	// Run the command
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failure to execute cp command: %v", err)
-	}
-
-	return nil
+	return extractArchive(archive, dest, root+"/")
 }
 
 func RemoveFirstPathElement(path string) string {

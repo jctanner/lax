@@ -5,14 +5,16 @@ GLOBAL
 ***************************************************************/
 
 type RepoMeta struct {
-	Date                string       `json:"date"`
-	CollectionManifests RepoMetaFile `json:"collection_manifests"`
-	CollectionFiles     RepoMetaFile `json:"collection_files"`
-	RoleManifests       RepoMetaFile `json:"role_manifests"`
-	RoleFiles           RepoMetaFile `json:"role_files"`
+	ArtifactSHA256      map[string]string `json:"artifact_sha256"`
+	Date                string            `json:"date"`
+	CollectionManifests RepoMetaFile      `json:"collection_manifests"`
+	CollectionFiles     RepoMetaFile      `json:"collection_files"`
+	RoleManifests       RepoMetaFile      `json:"role_manifests"`
+	RoleFiles           RepoMetaFile      `json:"role_files"`
 }
 
 type RepoMetaFile struct {
+	SHA256   string `json:"sha256,omitempty"`
 	Date     string `json:"date"`
 	Filename string `json:"filename"`
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/jctanner/lax/internal/types"
@@ -28,29 +29,30 @@ func CreateRepo(kwargs *types.CmdKwargs) error {
 
 	// assert it's a dir that exists
 	if !utils.IsDir(apath) {
-		fmt.Printf("%s is not a directory\n", apath)
-		return nil
+		return fmt.Errorf("%s is not a directory", apath)
 	}
 
 	// assert it has a collections subdir
+	digests := make(map[string]string)
 	collectionsPath := filepath.Join(apath, "collections")
-	err = processCollections(apath, collectionsPath)
+	err = processCollections(apath, collectionsPath, digests)
 	if err != nil {
-		fmt.Printf("ERROR: %s\n", err)
+		return err
 	}
 
 	// assert it has a collections subdir
 	rolesPath := filepath.Join(apath, "roles")
-	err = processRoles(apath, rolesPath)
+	err = processRoles(apath, rolesPath, digests)
 	if err != nil {
-		fmt.Printf("ERROR: %s\n", err)
+		return err
 	}
 
 	// write repodata.json
 	currentTime := time.Now().UTC()
 	isoFormattedCurrent := currentTime.Format(time.RFC3339)
 	rMeta := RepoMeta{
-		Date: isoFormattedCurrent,
+		ArtifactSHA256: digests,
+		Date:           isoFormattedCurrent,
 		CollectionManifests: RepoMetaFile{
 			Date:     isoFormattedCurrent,
 			Filename: "collection_manifests.tar.gz",
@@ -69,6 +71,23 @@ func CreateRepo(kwargs *types.CmdKwargs) error {
 		},
 	}
 
+	if !utils.IsDir(rolesPath) {
+		rMeta.RoleManifests = RepoMetaFile{}
+		rMeta.RoleFiles = RepoMetaFile{}
+	}
+	if !utils.IsDir(collectionsPath) {
+		rMeta.CollectionManifests = RepoMetaFile{}
+		rMeta.CollectionFiles = RepoMetaFile{}
+	}
+	for _, manifest := range []*RepoMetaFile{&rMeta.RoleManifests, &rMeta.CollectionManifests} {
+		if manifest.Filename == "" {
+			continue
+		}
+		manifest.SHA256, err = utils.FileSHA256(filepath.Join(apath, manifest.Filename))
+		if err != nil {
+			return err
+		}
+	}
 	// Marshal the RepoMeta instance to JSON
 	jsonData, err := json.MarshalIndent(rMeta, "", "  ")
 	if err != nil {
@@ -94,7 +113,7 @@ func CreateRepo(kwargs *types.CmdKwargs) error {
 	return nil
 }
 
-func processCollections(basePath string, collectionsPath string) error {
+func processCollections(basePath string, collectionsPath string, digests map[string]string) error {
 
 	if !utils.IsDir(collectionsPath) {
 		fmt.Printf("%s is not a directory\n", collectionsPath)
@@ -120,6 +139,11 @@ func processCollections(basePath string, collectionsPath string) error {
 	collectionFilesCache := []CollectionCachedFileInfo{}
 
 	for _, file := range collectionTarBalls {
+		digest, err := utils.FileSHA256(file)
+		if err != nil {
+			return err
+		}
+		digests["collections/"+filepath.Base(file)] = digest
 		fmt.Printf("%s\n", file)
 
 		// get MANIFEST.json + FILES.json
@@ -165,7 +189,9 @@ func processCollections(basePath string, collectionsPath string) error {
 	// write manifests.tar.gz
 	collectionManifestsFilePath := filepath.Join(basePath, "collection_manifests.tar.gz")
 	fmt.Printf("write %s\n", collectionManifestsFilePath)
-	createCollectionManifestsTarGz(collectionManifests, collectionManifestsFilePath)
+	if err := createCollectionManifestsTarGz(collectionManifests, collectionManifestsFilePath); err != nil {
+		return err
+	}
 
 	// write files.tar.gz
 	fmt.Printf("total files %d\n", len(collectionFilesCache))
@@ -175,7 +201,7 @@ func processCollections(basePath string, collectionsPath string) error {
 	return nil
 }
 
-func processRoles(basePath string, rolesPath string) error {
+func processRoles(basePath string, rolesPath string, digests map[string]string) error {
 	if !utils.IsDir(rolesPath) {
 		fmt.Printf("%s is not a directory\n", rolesPath)
 		return nil
@@ -200,23 +226,37 @@ func processRoles(basePath string, rolesPath string) error {
 	roleFilesCache := []RoleCachedFileInfo{}
 
 	for _, f := range roleTarBalls {
+		digest, err := utils.FileSHA256(f)
+		if err != nil {
+			return err
+		}
+		digests["roles/"+filepath.Base(f)] = digest
 		fmt.Printf("tar: %s\n", f)
 
-		rmeta, _ := GetRoleMetaFromTarball(f)
-
-		// -always- define the namespace even if the role
-		// author did not.
-		if rmeta.GalaxyInfo.Namespace == "" {
-			rmeta.GalaxyInfo.Namespace = extractRoleNamespaceFromTarName(f)
+		rmeta, err := GetRoleMetaFromTarball(f)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", f, err)
 		}
 
-		if rmeta.GalaxyInfo.RoleName == "" {
-			rmeta.GalaxyInfo.RoleName = extractRoleNameFromTarName(f)
+		// The artifact filename carries the repository version, including
+		// prerelease and build suffixes that can themselves contain hyphens.
+		g := &rmeta.GalaxyInfo
+		base := strings.TrimSuffix(filepath.Base(f), ".tar.gz")
+		if g.Namespace == "" {
+			g.Namespace, _, _ = strings.Cut(base, "-")
 		}
-
-		if rmeta.GalaxyInfo.Version == "" {
-			rmeta.GalaxyInfo.Version = extractRoleVersionFromTarName(f)
+		suffix, ok := strings.CutPrefix(base, g.Namespace+"-")
+		if !ok || g.Namespace == "" {
+			return fmt.Errorf("invalid role namespace in %s", f)
 		}
+		if g.RoleName == "" {
+			g.RoleName, _, _ = strings.Cut(suffix, "-")
+		}
+		version, ok := strings.CutPrefix(suffix, g.RoleName+"-")
+		if !ok || g.RoleName == "" || version == "" {
+			return fmt.Errorf("invalid role name or version in %s", f)
+		}
+		g.Version = version
 
 		pretty, _ := utils.PrettyPrint(rmeta)
 		fmt.Println(pretty)
@@ -243,7 +283,9 @@ func processRoles(basePath string, rolesPath string) error {
 	// write manifests.tar.gz
 	roleMetaFilePath := filepath.Join(basePath, "role_manifests.tar.gz")
 	fmt.Printf("write %s\n", roleMetaFilePath)
-	createRoleMetaTarGz(rolesMeta, roleMetaFilePath)
+	if err := createRoleMetaTarGz(rolesMeta, roleMetaFilePath); err != nil {
+		return err
+	}
 
 	// write files.tar.gz
 	fmt.Printf("total files %d\n", len(roleFilesCache))

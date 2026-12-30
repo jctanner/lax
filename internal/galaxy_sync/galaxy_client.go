@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/ioutil"
+
 	"net/http"
 	"net/url"
 	"os"
@@ -17,93 +17,126 @@ import (
 
 type CachedGalaxyClient struct {
 	baseUrl     string
-	authUrl     string
-	token       string
 	accessToken string
 	apiPrefix   string
 	cachePath   string
 }
 
-func NewCachedGalaxyClient(baseUrl string, authUrl string, token string, apiPrefix string, cachePath string) CachedGalaxyClient {
-
-	// create the access token if there is an authUrl ...
-	var accessToken string
-
-	// If authUrl is provided, fetch the access token
-	if authUrl != "" {
-		// Prepare the form data
-		formData := url.Values{}
-		formData.Set("grant_type", "refresh_token")
-		formData.Set("client_id", "cloud-services")
-		formData.Set("refresh_token", token)
-		fmt.Printf("Form Data: %s\n", formData.Encode())
-
-		// Create the HTTP POST request
-		resp, err := http.PostForm(authUrl, formData)
-		if err != nil {
-			fmt.Printf("Error making request to authUrl: %v\n", err)
-			return CachedGalaxyClient{}
-		}
-		defer resp.Body.Close()
-
-		// Read the response body
-		body, err := ioutil.ReadAll(resp.Body)
-		if err != nil {
-			fmt.Printf("Error reading response body: %v\n", err)
-			return CachedGalaxyClient{}
-		}
-
-		// Parse the response JSON
-		var respData map[string]interface{}
-		err = json.Unmarshal(body, &respData)
-		if err != nil {
-			fmt.Printf("Error unmarshalling response JSON: %v\n", err)
-			return CachedGalaxyClient{}
-		}
-
-		// Extract the access token
-		if newtoken, ok := respData["access_token"].(string); ok {
-			logrus.Infof("Access token: %s\n", newtoken)
-			accessToken = newtoken
-		} else {
-			fmt.Printf("Access token not found in response: %v\n", respData)
+func NewCachedGalaxyClient(baseUrl, authUrl, token, apiPrefix, cachePath string) (CachedGalaxyClient, error) {
+	c := CachedGalaxyClient{baseUrl: baseUrl, apiPrefix: apiPrefix, cachePath: cachePath}
+	if authUrl == "" {
+		return c, nil
+	}
+	if token == "" {
+		return c, fmt.Errorf("crc-sync requires LAX_CRC_TOKEN or --token")
+	}
+	for _, raw := range []string{baseUrl, authUrl} {
+		endpoint, err := url.Parse(raw)
+		if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.Scheme != "https" {
+			return c, fmt.Errorf("authenticated sync requires HTTPS endpoints without embedded credentials")
 		}
 	}
-
-	return CachedGalaxyClient{
-		baseUrl:     baseUrl,
-		authUrl:     authUrl,
-		token:       token,
-		accessToken: accessToken,
-		apiPrefix:   apiPrefix,
-		cachePath:   cachePath,
+	// Never replay the refresh token to a redirect target.
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.PostForm(authUrl, url.Values{
+		"grant_type": {"refresh_token"}, "client_id": {"cloud-services"}, "refresh_token": {token},
+	})
+	if err != nil {
+		return c, fmt.Errorf("authentication request failed")
 	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return c, fmt.Errorf("authentication failed (HTTP %d)", resp.StatusCode)
+	}
+	var data struct {
+		Token string `json:"access_token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil || data.Token == "" {
+		return c, fmt.Errorf("authentication response missing a valid access token")
+	}
+	c.accessToken = data.Token
+	return c, nil
 }
 
-func (c *CachedGalaxyClient) GetUrl(url string) (resp *http.Response, err error) {
-	logrus.Infof("GET URL %s", url)
-
-	// Create a new HTTP request
-	req, err := http.NewRequest("GET", url, nil)
+func (c *CachedGalaxyClient) GetUrl(raw string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, raw, nil)
+	if err != nil || req.URL.User != nil {
+		return nil, fmt.Errorf("invalid Galaxy request URL")
+	}
+	origin, err := url.Parse(c.baseUrl)
 	if err != nil {
-		logrus.Errorf("Error creating HTTP request: %v", err)
-		return nil, err
+		return nil, fmt.Errorf("invalid Galaxy server URL")
 	}
-
-	// Add Authorization header if accessToken is non-empty
-	if c.accessToken != "" {
-		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.accessToken))
-		logrus.Infof("Added Authorization header with token")
+	sameOrigin := func(u *url.URL) bool { return u.Scheme == origin.Scheme && strings.EqualFold(u.Host, origin.Host) }
+	if c.accessToken != "" && req.URL.Scheme != "https" {
+		return nil, fmt.Errorf("authenticated sync requires HTTPS downloads")
 	}
-
-	// Use the default HTTP client to send the request
-	resp, err = http.DefaultClient.Do(req)
+	if c.accessToken != "" && sameOrigin(req.URL) {
+		req.Header.Set("Authorization", "Bearer "+c.accessToken)
+	}
+	client := http.Client{CheckRedirect: func(next *http.Request, via []*http.Request) error {
+		if len(via) >= 10 || next.URL.User != nil || (c.accessToken != "" && next.URL.Scheme != "https") {
+			return http.ErrUseLastResponse
+		}
+		if !sameOrigin(next.URL) {
+			next.Header.Del("Authorization")
+		}
+		next.Header.Del("Referer")
+		return nil
+	}}
+	resp, err := client.Do(req)
 	if err != nil {
-		logrus.Errorf("Error making HTTP request: %v", err)
-		return nil, err
+		return nil, fmt.Errorf("Galaxy request failed")
 	}
-
 	return resp, nil
+}
+
+func (c *CachedGalaxyClient) download(raw, dest, want string) error {
+	if utils.IsFile(dest) {
+		if want == "" {
+			return nil
+		}
+		if got, err := utils.FileSHA256(dest); err == nil && strings.EqualFold(got, want) {
+			return nil
+		}
+		if err := os.Remove(dest); err != nil {
+			return err
+		}
+	}
+	resp, err := c.GetUrl(raw)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("artifact download failed (HTTP %d)", resp.StatusCode)
+	}
+	file, err := os.CreateTemp(filepath.Dir(dest), "download-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, err = io.Copy(file, resp.Body)
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if want != "" {
+		got, err := utils.FileSHA256(file.Name())
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(got, want) {
+			return fmt.Errorf("Galaxy SHA-256 mismatch for %s", filepath.Base(dest))
+		}
+	}
+	if err := os.Chmod(file.Name(), 0644); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), dest)
 }
 
 // Role represents a single role in the response
@@ -166,7 +199,7 @@ func (c *CachedGalaxyClient) GetRoles(namespace string, name string, latest_only
 
 	for url != "" {
 		pct := Percentage(roleCount, rolesFetched)
-		fmt.Printf("%d|%d %d%% %s\n", roleCount, rolesFetched, pct, url)
+		fmt.Printf("%d|%d %d%%\n", roleCount, rolesFetched, pct)
 
 		cacheFile := c.getCacheFilePath(url)
 
@@ -215,7 +248,6 @@ func (c *CachedGalaxyClient) GetRoleVersions(roleID int, latest_only bool) ([]Ro
 	url := fmt.Sprintf("%s/api/v1/roles/%d/versions/", c.baseUrl, roleID)
 
 	for url != "" {
-		fmt.Printf("\t%s\n", url)
 		cacheFile := c.getCacheFilePath(url)
 
 		var versionsResponse RoleVersionsResponse
@@ -293,6 +325,9 @@ func (c *CachedGalaxyClient) getCacheFilePath(url string) string {
 
 // isCacheFileExist checks if the cache file exists
 func (c *CachedGalaxyClient) isCacheFileExist(path string) bool {
+	if c.accessToken != "" {
+		return false
+	}
 	_, err := os.Stat(path)
 	return !os.IsNotExist(err)
 }
@@ -327,7 +362,6 @@ func (c *CachedGalaxyClient) loadCollectionVersionDetailFromCache(path string, r
 }
 
 func (c *CachedGalaxyClient) fetchCollectionVersionDetailsFromServer(url string, path string, response *CollectionVersionDetail) error {
-	logrus.Infof("FETCH_COLLECTION_VERSION_DETAILS %s", url)
 	//resp, err := http.Get(url)
 	resp, err := c.GetUrl(url)
 	if err != nil {
@@ -336,7 +370,7 @@ func (c *CachedGalaxyClient) fetchCollectionVersionDetailsFromServer(url string,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to fetch collection version details: %s", resp.Status)
+		return fmt.Errorf("failed to fetch collection version details: HTTP %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -348,6 +382,9 @@ func (c *CachedGalaxyClient) fetchCollectionVersionDetailsFromServer(url string,
 		return err
 	}
 
+	if c.accessToken != "" {
+		return nil
+	}
 	return os.WriteFile(path, body, 0644)
 }
 
@@ -362,7 +399,6 @@ func (c *CachedGalaxyClient) loadVersionsFromCache(path string, response *RoleVe
 
 // fetchFromServer fetches the response from the server and saves it to the cache file
 func (c *CachedGalaxyClient) fetchFromServer(url, cacheFile string, response *RolesResponse) error {
-	logrus.Infof("FETCH_ROLES %s", url)
 	//resp, err := http.Get(url)
 	resp, err := c.GetUrl(url)
 	if err != nil {
@@ -371,7 +407,7 @@ func (c *CachedGalaxyClient) fetchFromServer(url, cacheFile string, response *Ro
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to fetch: %s", resp.Status)
+		return fmt.Errorf("failed to fetch: HTTP %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -383,12 +419,14 @@ func (c *CachedGalaxyClient) fetchFromServer(url, cacheFile string, response *Ro
 		return err
 	}
 
+	if c.accessToken != "" {
+		return nil
+	}
 	return os.WriteFile(cacheFile, body, 0644)
 }
 
 // fetchFromServer fetches the response from the server and saves it to the cache file
 func (c *CachedGalaxyClient) fetchCollectionsFromServer(url, cacheFile string, response *CollectionResponse) error {
-	logrus.Infof("FETCH_COLLECTIONS %s", url)
 	//resp, err := http.Get(url)
 	resp, err := c.GetUrl(url)
 	if err != nil {
@@ -397,7 +435,7 @@ func (c *CachedGalaxyClient) fetchCollectionsFromServer(url, cacheFile string, r
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to fetch collections: %s", resp.Status)
+		return fmt.Errorf("failed to fetch collections: HTTP %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -409,11 +447,13 @@ func (c *CachedGalaxyClient) fetchCollectionsFromServer(url, cacheFile string, r
 		return err
 	}
 
+	if c.accessToken != "" {
+		return nil
+	}
 	return os.WriteFile(cacheFile, body, 0644)
 }
 
 func (c *CachedGalaxyClient) fetchVersionsFromServer(url, cacheFile string, response *RoleVersionsResponse) error {
-	logrus.Infof("FETCH_ROLE_VERSIONS %s", url)
 	//resp, err := http.Get(url)
 	resp, err := c.GetUrl(url)
 	if err != nil {
@@ -422,7 +462,7 @@ func (c *CachedGalaxyClient) fetchVersionsFromServer(url, cacheFile string, resp
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to fetch role versions: %s", resp.Status)
+		return fmt.Errorf("failed to fetch role versions: HTTP %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -434,6 +474,9 @@ func (c *CachedGalaxyClient) fetchVersionsFromServer(url, cacheFile string, resp
 		return err
 	}
 
+	if c.accessToken != "" {
+		return nil
+	}
 	return os.WriteFile(cacheFile, body, 0644)
 }
 
@@ -548,7 +591,7 @@ func (c *CachedGalaxyClient) GetCollections(namespace string, name string, lates
 
 	for url != "" {
 		pct := Percentage(collectionCount, collectionsFetched)
-		logrus.Infof("%d|%d %d%% %s\n", collectionCount, collectionsFetched, pct, url)
+		logrus.Infof("%d|%d %d%%\n", collectionCount, collectionsFetched, pct)
 
 		cacheFile := c.getCacheFilePath(url)
 
@@ -566,7 +609,6 @@ func (c *CachedGalaxyClient) GetCollections(namespace string, name string, lates
 		}
 
 		for _, col := range collectionsResponse.Data {
-			logrus.Debugf("process collection result: %v\n", col)
 			// need to get the details page to find the download url ...
 			// /api/v3/plugin/ansible/content/published/collections/index/geerlingguy/mac/versions/4.0.1/
 			//logrus.Infof("%v\n", col)
@@ -579,7 +621,6 @@ func (c *CachedGalaxyClient) GetCollections(namespace string, name string, lates
 				col.CollectionVersion.Name,
 				col.CollectionVersion.Version,
 			)
-			logrus.Debugf("details url: %s\n", detailsUrl)
 
 			detailsCacheFile := c.getCacheFilePath(detailsUrl)
 			var details CollectionVersionDetail
@@ -599,7 +640,6 @@ func (c *CachedGalaxyClient) GetCollections(namespace string, name string, lates
 			}
 
 			//detail,_ := c.fetchCollectionVersionDetail(, detailsUrl, )
-			logrus.Debugf("download-url: %s\n", details.DownloadUrl)
 
 			allCollectionVersionDetails = append(allCollectionVersionDetails, details)
 		}

@@ -1,6 +1,11 @@
 package types
 
 type CmdKwargs struct {
+	Offline             bool
+	Refresh             bool
+	Locked              bool
+	Prefetch            bool
+	Lockfile            string
 	Server              string
 	ApiPrefix           string
 	AuthUrl             string

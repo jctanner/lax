@@ -8,5 +8,5 @@ func syncCollections(server string, dest string, apiClient CachedGalaxyClient, n
 	if err != nil {
 		logrus.Errorf("Error fetching collections: %v", err)
 	}
-	return collections, nil
+	return collections, err
 }

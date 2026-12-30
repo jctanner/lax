@@ -12,8 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/jctanner/lax/internal/collections"
-	"github.com/jctanner/lax/internal/roles"
+	"github.com/jctanner/lax/internal/install"
 )
 
 func SetLogLevel(kwargs *types.CmdKwargs) {
@@ -37,7 +36,7 @@ func Execute() {
 	kwargs.DestDir = defaultDestDir
 	kwargs.CacheDir = defaultCacheDir
 
-	var rootCmd = &cobra.Command{Use: "cli"}
+	var rootCmd = &cobra.Command{Use: "lax"}
 
 	var roleCmd = &cobra.Command{
 		Use:   "role",
@@ -59,9 +58,9 @@ func Execute() {
 	var createRepoCmd = &cobra.Command{
 		Use:   "createrepo",
 		Short: "Create repository metadata from a directory of artifacts",
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			SetLogLevel(&kwargs)
-			repository.CreateRepo(&kwargs)
+			return repository.CreateRepo(&kwargs)
 		},
 	}
 
@@ -73,42 +72,40 @@ func Execute() {
 		},
 	}
 
-	var collectionInstallCmd = &cobra.Command{
-		Use:   "install",
-		Short: "Install",
-		Run: func(cmd *cobra.Command, args []string) {
-			SetLogLevel(&kwargs)
-			if kwargs.DestDir == "" {
-				kwargs.DestDir = defaultDestDir
-			}
-			if kwargs.CacheDir == "" {
-				kwargs.CacheDir = defaultCacheDir
-			}
-			logrus.Debugf("INSTALL1: cachedir:%s dest:%s\n", kwargs.CacheDir, kwargs.DestDir)
-			collections.Install(&kwargs, args)
-		},
-	}
-
-	var roleInstallCmd = &cobra.Command{
-		Use:   "install",
-		Short: "Install",
-		Run: func(cmd *cobra.Command, args []string) {
-			SetLogLevel(&kwargs)
-			if kwargs.DestDir == "" {
-				kwargs.DestDir = defaultDestDir
-			}
-			if kwargs.CacheDir == "" {
-				kwargs.CacheDir = defaultCacheDir
-			}
-			logrus.Debugf("INSTALL1: cachedir:%s dest:%s\n", kwargs.CacheDir, kwargs.DestDir)
-			roles.Install(&kwargs, args)
-		},
+	installCommand := func(kind repository.Kind) *cobra.Command {
+		opts := types.CmdKwargs{}
+		cmd := &cobra.Command{
+			Use:   "install [namespace.name[:version] ...]",
+			Short: "Install " + string(kind) + " from arguments or -r requirements.yml",
+			RunE: func(cmd *cobra.Command, args []string) error {
+				SetLogLevel(&opts)
+				return install.Install(kind, &opts, args)
+			},
+		}
+		flags := cmd.Flags()
+		flags.StringVar(&opts.Server, "server", "", "repository directory or URL (default current directory, or lock source)")
+		cacheFlags(cmd, &opts, defaultCacheDir)
+		lockFlags(cmd, &opts)
+		flags.StringVar(&opts.DestDir, "dest", defaultDestDir, "installation directory")
+		flags.StringVarP(&opts.RequirementsFile, "requirements-file", "r", "", "requirements file")
+		flags.BoolVar(&opts.Verbose, "verbose", false, "use debug output")
+		if kind == "" {
+			cmd.Use = "install -r requirements.yml"
+			cmd.Short = "Install roles and collections from a requirements file"
+			cmd.Args = cobra.NoArgs
+			cmd.MarkFlagRequired("requirements-file")
+		} else {
+			flags.StringVar(&opts.Namespace, "namespace", "", "namespace")
+			flags.StringVar(&opts.Name, "name", "", "name")
+			flags.StringVar(&opts.Version, "version", "", "version constraint")
+		}
+		return cmd
 	}
 
 	var syncCmd = &cobra.Command{
 		Use:   "galaxy-sync",
 		Short: "Sync content from galaxy into a lax repo directory",
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			SetLogLevel(&kwargs)
 			if kwargs.Server == "" || kwargs.Server == "https://console.redhat.com" {
 				kwargs.Server = "https://galaxy.ansible.com"
@@ -116,33 +113,26 @@ func Execute() {
 			kwargs.ApiPrefix = "/api"
 			kwargs.AuthUrl = ""
 
-			fmt.Println("###########################################")
-			fmt.Printf("%v\n", kwargs)
-			fmt.Println("###########################################")
-
-			err := galaxy_sync.GalaxySync(&kwargs)
-			if err != nil {
-				logrus.Errorf("ERROR: %s\n", err)
-			}
+			return galaxy_sync.GalaxySync(&kwargs)
 		},
 	}
 
 	var crcSyncCmd = &cobra.Command{
 		Use:   "crc-sync",
 		Short: "Sync content from console.redhat.com into a lax repo directory",
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			SetLogLevel(&kwargs)
 			if kwargs.Server == "" || kwargs.Server == "https://galaxy.ansible.com" {
 				kwargs.Server = "https://console.redhat.com"
 			}
 			kwargs.ApiPrefix = "/api/automation-hub"
+			if kwargs.Token == "" {
+				kwargs.Token = os.Getenv("LAX_CRC_TOKEN")
+			}
 			if kwargs.AuthUrl == "" {
 				kwargs.AuthUrl = "https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token"
 			}
-			err := galaxy_sync.GalaxySync(&kwargs)
-			if err != nil {
-				logrus.Errorf("ERROR: %s\n", err)
-			}
+			return galaxy_sync.GalaxySync(&kwargs)
 		},
 	}
 
@@ -150,23 +140,6 @@ func Execute() {
 	createRepoCmd.Flags().BoolVar(&kwargs.CollectionsOnly, "collections", false, "just process collections")
 	createRepoCmd.Flags().BoolVar(&kwargs.RolesOnly, "roles", false, "just process roles")
 	createRepoCmd.Flags().BoolVar(&kwargs.Verbose, "verbose", false, "use debug output")
-
-	collectionInstallCmd.Flags().StringVar(&kwargs.Server, "server", "https://github.com", "server")
-	collectionInstallCmd.Flags().StringVar(&kwargs.Namespace, "namespace", "", "namespace")
-	collectionInstallCmd.Flags().StringVar(&kwargs.Name, "name", "", "name")
-	collectionInstallCmd.Flags().StringVar(&kwargs.Version, "version", "", "version")
-	collectionInstallCmd.Flags().StringVar(&kwargs.DestDir, "dest", defaultDestDir, "where to install")
-	collectionInstallCmd.Flags().StringVar(&kwargs.CacheDir, "cachedir", defaultCacheDir, "where to store intermediate files")
-	collectionInstallCmd.Flags().StringVarP(&kwargs.RequirementsFile, "requirements-file", "r", "", "requirements file")
-	collectionInstallCmd.Flags().BoolVar(&kwargs.Verbose, "verbose", false, "use debug output")
-
-	roleInstallCmd.Flags().StringVar(&kwargs.Server, "server", "https://github.com", "server")
-	roleInstallCmd.Flags().StringVar(&kwargs.Namespace, "namespace", "", "namespace")
-	roleInstallCmd.Flags().StringVar(&kwargs.Name, "name", "", "name")
-	roleInstallCmd.Flags().StringVar(&kwargs.Version, "version", "", "version")
-	roleInstallCmd.Flags().StringVar(&kwargs.CacheDir, "cachedir", defaultCacheDir, "where to store intermediate files")
-	roleInstallCmd.Flags().StringVar(&kwargs.DestDir, "dest", defaultDestDir, "where to install")
-	roleInstallCmd.Flags().BoolVar(&kwargs.Verbose, "verbose", false, "use debug output")
 
 	syncCmd.Flags().StringVar(&kwargs.Server, "server", "https://galaxy.ansible.com", "remote server")
 	syncCmd.Flags().StringVar(&kwargs.DestDir, "dest", "", "where to store the data")
@@ -184,7 +157,7 @@ func Execute() {
 
 	crcSyncCmd.Flags().StringVar(&kwargs.Server, "server", "", "remote server")
 	crcSyncCmd.Flags().StringVar(&kwargs.AuthUrl, "auth_url", "https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token", "auth url")
-	crcSyncCmd.Flags().StringVar(&kwargs.Token, "token", "", "authentication token")
+	crcSyncCmd.Flags().StringVar(&kwargs.Token, "token", "", "authentication token (prefer LAX_CRC_TOKEN)")
 	crcSyncCmd.Flags().StringVar(&kwargs.DestDir, "dest", "", "where to store the data")
 	crcSyncCmd.Flags().BoolVar(&kwargs.CollectionsOnly, "collections", false, "just sync collections")
 	crcSyncCmd.Flags().BoolVar(&kwargs.RolesOnly, "roles", false, "just sync roles")
@@ -199,14 +172,17 @@ func Execute() {
 	crcSyncCmd.MarkFlagRequired("dest")
 
 	roleCmd.AddCommand(initCmd)
-	roleCmd.AddCommand(roleInstallCmd)
+	roleCmd.AddCommand(installCommand(repository.Roles))
 
 	collectionCmd.AddCommand(initCmd)
-	collectionCmd.AddCommand(collectionInstallCmd)
+	collectionCmd.AddCommand(installCommand(repository.Collections))
+	rootCmd.AddCommand(installCommand(""))
 
 	//repoCmd.AddCommand(initCmd)
 	//repoCmd.AddCommand(installCmd)
 
+	projectCommands(rootCmd, defaultCacheDir, defaultDestDir)
+	rootCmd.AddCommand(closureCommand(defaultCacheDir))
 	rootCmd.AddCommand(createRepoCmd)
 	rootCmd.AddCommand(syncCmd)
 	rootCmd.AddCommand(crcSyncCmd)
